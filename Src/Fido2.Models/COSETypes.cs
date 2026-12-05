@@ -273,6 +273,7 @@ public static class COSE
             "1.2.840.10045.2.1" => KeyType.EC2, // ecPublicKey
             "1.2.840.113549.1.1.1" => KeyType.RSA,
             "1.3.101.112" => KeyType.OKP,
+            "2.16.840.1.101.3.4.3.17" or "2.16.840.1.101.3.4.3.18" or "2.16.840.1.101.3.4.3.19" => KeyType.AKP, // ML-DSA-44/65/87
             _ => throw new Fido2VerificationException(Fido2ErrorCode.InvalidCredentialPublicKey, $"Unknown public key algorithm OID {oid}")
         };
     }
