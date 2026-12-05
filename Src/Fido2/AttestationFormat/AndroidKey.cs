@@ -127,6 +127,88 @@ internal sealed class AndroidKey : AttestationVerifier
         return found;
     }
 
+#if NET10_0_OR_GREATER
+    private const string MLDsa44Oid = "2.16.840.1.101.3.4.3.17";
+    private const string MLDsa65Oid = "2.16.840.1.101.3.4.3.18";
+    private const string MLDsa87Oid = "2.16.840.1.101.3.4.3.19";
+#endif
+
+    /// <summary>
+    /// Verifies the attestation signature with the key in the attestation certificate, which for android-key is the
+    /// credential key itself: ECDSA, RSA, or (on .NET 10 and later) ML-DSA.
+    /// </summary>
+    /// <exception cref="Fido2VerificationException">The certificate holds a key of another type, or one that cannot be
+    /// decoded, or <paramref name="alg"/> does not fit the key.</exception>
+    private static bool VerifyAttestationSignature(X509Certificate2 cert, COSE.Algorithm alg, byte[] data, byte[] sig)
+    {
+        try
+        {
+            using (var ecdsa = cert.GetECDsaPublicKey())
+            {
+                if (ecdsa is not null)
+                {
+                    // The signature is the DER Ecdsa-Sig-Value of WebAuthn §6.5.6; a malformed one simply fails to verify.
+                    return ecdsa.VerifyData(data, sig, CryptoUtils.HashAlgFromCOSEAlg(alg), DSASignatureFormat.Rfc3279DerSequence);
+                }
+            }
+
+            using (var rsa = cert.GetRSAPublicKey())
+            {
+                if (rsa is not null)
+                {
+                    var padding = alg switch
+                    {
+                        COSE.Algorithm.PS256 or COSE.Algorithm.PS384 or COSE.Algorithm.PS512 => RSASignaturePadding.Pss,
+                        COSE.Algorithm.RS1 or COSE.Algorithm.RS256 or COSE.Algorithm.RS384 or COSE.Algorithm.RS512 => RSASignaturePadding.Pkcs1,
+                        _ => throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationAlgorithm),
+                    };
+
+                    return rsa.VerifyData(data, sig, CryptoUtils.HashAlgFromCOSEAlg(alg), padding);
+                }
+            }
+
+#if NET10_0_OR_GREATER
+            // X509Certificate2.GetMLDsaPublicKey is still marked experimental. RFC 9881 makes the subjectPublicKey the raw
+            // ML-DSA public key, so import that, as CredentialPublicKey does for the COSE form.
+            var keyAlgorithm = cert.PublicKey.Oid.Value switch
+            {
+                MLDsa44Oid => MLDsaAlgorithm.MLDsa44,
+                MLDsa65Oid => MLDsaAlgorithm.MLDsa65,
+                MLDsa87Oid => MLDsaAlgorithm.MLDsa87,
+                _ => null,
+            };
+
+            if (keyAlgorithm is not null)
+            {
+                if (!MLDsa.IsSupported)
+                    throw new Fido2VerificationException(Fido2ErrorCode.UnimplementedAlgorithm, $"Attestation algorithm {alg} requires a platform that supports System.Security.Cryptography.MLDsa.");
+
+                var expected = alg switch
+                {
+                    COSE.Algorithm.MLDSA44 => MLDsaAlgorithm.MLDsa44,
+                    COSE.Algorithm.MLDSA65 => MLDsaAlgorithm.MLDsa65,
+                    COSE.Algorithm.MLDSA87 => MLDsaAlgorithm.MLDsa87,
+                    _ => throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationAlgorithm),
+                };
+
+                if (keyAlgorithm != expected)
+                    throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationAlgorithm);
+
+                using var mldsa = MLDsa.ImportMLDsaPublicKey(keyAlgorithm, cert.PublicKey.EncodedKeyValue.RawData);
+
+                // ML-DSA signs the message directly, with no digest step.
+                return mldsa.VerifyData(data, sig);
+            }
+#endif
+        }
+        catch (CryptographicException ex)
+        {
+            throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationPublicKey, ex);
+        }
+
+        throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationPublicKey);
+    }
+
     public override ValueTask<VerifyAttestationResult> VerifyAsync(VerifyAttestationRequest request)
     {
         // 1. Verify that attStmt is valid CBOR conforming to the syntax defined above and perform CBOR decoding on it to extract the contained fields
@@ -169,24 +251,8 @@ internal sealed class AndroidKey : AttestationVerifier
         X509Certificate2 androidKeyCert = trustPath[0];
 
         // The attestation public key comes out of a certificate the authenticator supplied, so an undecodable
-        // key is the attestation's fault, not a cryptographic failure of the verifier. GetECDsaPublicKey returns
-        // null for any other key algorithm, and the signature check below only handles ECDSA, so say so rather
-        // than dereference the null.
-        ECDsa? androidKeyPubKey;
-        try
-        {
-            androidKeyPubKey = androidKeyCert.GetECDsaPublicKey();
-        }
-        catch (CryptographicException ex)
-        {
-            throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationPublicKey, ex);
-        }
-
-        if (androidKeyPubKey is null)
-            throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationPublicKey);
-
-        // The signature is the DER Ecdsa-Sig-Value of WebAuthn §6.5.6; a malformed one simply fails to verify.
-        if (!androidKeyPubKey.VerifyData(request.Data, sig, CryptoUtils.HashAlgFromCOSEAlg(alg), DSASignatureFormat.Rfc3279DerSequence))
+        // key is the attestation's fault, not a cryptographic failure of the verifier.
+        if (!VerifyAttestationSignature(androidKeyCert, alg, request.Data, sig))
             throw new Fido2VerificationException(Fido2ErrorCode.InvalidAttestation, Fido2ErrorMessages.InvalidAndroidKeyAttestationSignature);
 
         // 3. Verify that the public key in the first certificate in x5c matches the credentialPublicKey in the attestedCredentialData in authenticatorData.

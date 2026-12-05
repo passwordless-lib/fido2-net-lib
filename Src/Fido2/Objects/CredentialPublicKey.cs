@@ -131,6 +131,31 @@ public sealed class CredentialPublicKey
                     break;
 #endif
                 }
+            case COSE.KeyType.AKP:
+                {
+#if NET10_0_OR_GREATER
+                    // RFC 9881 makes the subjectPublicKey of an ML-DSA certificate the raw public key, which is also
+                    // what RFC 9964 carries at label -1. The key's own OID must name the parameter set alg selects.
+                    var expectedOid = _alg switch
+                    {
+                        COSE.Algorithm.MLDSA44 => "2.16.840.1.101.3.4.3.17",
+                        COSE.Algorithm.MLDSA65 => "2.16.840.1.101.3.4.3.18",
+                        COSE.Algorithm.MLDSA87 => "2.16.840.1.101.3.4.3.19",
+                        _ => throw new Fido2VerificationException(Fido2ErrorCode.UnimplementedAlgorithm, $"Credential public key algorithm {_alg} is not supported for AKP keys"),
+                    };
+
+                    if (keyAlg != expectedOid)
+                        throw new Fido2VerificationException(Fido2ErrorCode.InvalidCredentialPublicKey, $"Algorithm {_alg} cannot be used with the public key algorithm {keyAlg}");
+
+                    _cpk.Add(COSE.KeyTypeParameter.Pub, cert.PublicKey.EncodedKeyValue.RawData);
+                    _mldsa = CreateMLDsa();
+                    break;
+#else
+                    throw new Fido2VerificationException(
+                        Fido2ErrorCode.UnimplementedAlgorithm,
+                        $"Credential public key algorithm {_alg} requires .NET 10 or later, which provides System.Security.Cryptography.MLDsa.");
+#endif
+                }
             default:
                 throw new Fido2VerificationException(Fido2ErrorCode.InvalidCredentialPublicKey, $"Missing or unknown kty {_type}");
         }

@@ -390,6 +390,130 @@ public class Packed : Fido2Tests.Attestation
         }
     }
 
+#if NET10_0_OR_GREATER
+
+    public static TheoryData<COSE.Algorithm, MLDsaAlgorithm> MLDsaAlgorithms => new()
+    {
+        { COSE.Algorithm.MLDSA44, MLDsaAlgorithm.MLDsa44 },
+        { COSE.Algorithm.MLDSA65, MLDsaAlgorithm.MLDsa65 },
+        { COSE.Algorithm.MLDSA87, MLDsaAlgorithm.MLDsa87 },
+    };
+
+    private void SetMLDsaCredentialPublicKey(COSE.Algorithm alg, MLDsa key)
+    {
+        _credentialPublicKey = new CredentialPublicKey(new CborMap
+        {
+            { COSE.KeyCommonParameter.KeyType, COSE.KeyType.AKP },
+            { COSE.KeyCommonParameter.Alg, alg },
+            { (int)COSE.KeyTypeParameter.Pub, key.ExportMLDsaPublicKey() }
+        });
+    }
+
+    [Theory]
+    [MemberData(nameof(MLDsaAlgorithms))]
+    public async Task TestSelfMLDsa(COSE.Algorithm alg, MLDsaAlgorithm parameterSet)
+    {
+        if (!MLDsa.IsSupported)
+        {
+            return;
+        }
+
+        using var key = MLDsa.GenerateKey(parameterSet);
+        SetMLDsaCredentialPublicKey(alg, key);
+
+        _attestationObject.Set("attStmt", new CborMap {
+            { "alg", alg },
+            { "sig", key.SignData(_attToBeSigned) }
+        });
+
+        var credential = await MakeAttestationResponseAsync(null, pubKeyCredParams: [new PubKeyCredParam(alg)]);
+
+        Assert.Equal("packed", credential.AttestationFormat);
+        Assert.Equal("self", credential.AttestationType);
+        Assert.Equal(_credentialPublicKey.GetBytes(), credential.PublicKey);
+    }
+
+    // Creating a certificate for an ML-DSA key still goes through APIs .NET 10 marks as experimental.
+#pragma warning disable SYSLIB5006
+    [Theory]
+    [MemberData(nameof(MLDsaAlgorithms))]
+    public async Task TestFullMLDsa(COSE.Algorithm alg, MLDsaAlgorithm parameterSet)
+    {
+        if (!MLDsa.IsSupported)
+        {
+            return;
+        }
+
+        DateTimeOffset notBefore = DateTimeOffset.UtcNow;
+        DateTimeOffset notAfter = notBefore.AddDays(2);
+        var attDN = new X500DistinguishedName("CN=Testing, OU=Authenticator Attestation, O=FIDO2-NET-LIB, C=US");
+
+        using var ecdsaRoot = ECDsa.Create();
+        var rootRequest = new CertificateRequest(rootDN, ecdsaRoot, HashAlgorithmName.SHA256);
+        rootRequest.CertificateExtensions.Add(caExt);
+        using X509Certificate2 root = rootRequest.CreateSelfSigned(notBefore, notAfter);
+
+        using var key = MLDsa.GenerateKey(parameterSet);
+        var attRequest = new CertificateRequest(attDN, X509SignatureGenerator.CreateForMLDsa(key).PublicKey, HashAlgorithmName.SHA256);
+        attRequest.CertificateExtensions.Add(notCAExt);
+        attRequest.CertificateExtensions.Add(idFidoGenCeAaGuidExt);
+
+        using X509Certificate2 attestnCert = attRequest.Create(root.SubjectName, X509SignatureGenerator.CreateForECDsa(ecdsaRoot), notBefore, notAfter, RandomNumberGenerator.GetBytes(12));
+
+        SetMLDsaCredentialPublicKey(alg, key);
+
+        _attestationObject.Set("attStmt", new CborMap {
+            { "alg", alg },
+            { "sig", key.SignData(_attToBeSigned) },
+            { "x5c", new CborArray { attestnCert.RawData, root.RawData } }
+        });
+
+        var credential = await MakeAttestationResponseAsync(null, pubKeyCredParams: [new PubKeyCredParam(alg)]);
+
+        Assert.Equal("packed", credential.AttestationFormat);
+        Assert.Equal("attca", credential.AttestationType);
+        Assert.Equal(_credentialPublicKey.GetBytes(), credential.PublicKey);
+    }
+
+    [Fact]
+    public async Task TestFullMLDsaAlgMismatch()
+    {
+        if (!MLDsa.IsSupported)
+        {
+            return;
+        }
+
+        DateTimeOffset notBefore = DateTimeOffset.UtcNow;
+        DateTimeOffset notAfter = notBefore.AddDays(2);
+        var attDN = new X500DistinguishedName("CN=Testing, OU=Authenticator Attestation, O=FIDO2-NET-LIB, C=US");
+
+        using var ecdsaRoot = ECDsa.Create();
+        var rootRequest = new CertificateRequest(rootDN, ecdsaRoot, HashAlgorithmName.SHA256);
+        rootRequest.CertificateExtensions.Add(caExt);
+        using X509Certificate2 root = rootRequest.CreateSelfSigned(notBefore, notAfter);
+
+        using var key = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
+        var attRequest = new CertificateRequest(attDN, X509SignatureGenerator.CreateForMLDsa(key).PublicKey, HashAlgorithmName.SHA256);
+        attRequest.CertificateExtensions.Add(notCAExt);
+        attRequest.CertificateExtensions.Add(idFidoGenCeAaGuidExt);
+
+        using X509Certificate2 attestnCert = attRequest.Create(root.SubjectName, X509SignatureGenerator.CreateForECDsa(ecdsaRoot), notBefore, notAfter, RandomNumberGenerator.GetBytes(12));
+
+        SetMLDsaCredentialPublicKey(COSE.Algorithm.MLDSA65, key);
+
+        _attestationObject.Set("attStmt", new CborMap {
+            { "alg", COSE.Algorithm.MLDSA87 },
+            { "sig", key.SignData(_attToBeSigned) },
+            { "x5c", new CborArray { attestnCert.RawData, root.RawData } }
+        });
+
+        var ex = await Assert.ThrowsAsync<Fido2VerificationException>(() => MakeAttestationResponseAsync(null, pubKeyCredParams: [new PubKeyCredParam(COSE.Algorithm.MLDSA65), new PubKeyCredParam(COSE.Algorithm.MLDSA87)]));
+        Assert.Equal(Fido2ErrorCode.InvalidCredentialPublicKey, ex.Code);
+    }
+#pragma warning restore SYSLIB5006
+
+#endif
+
     [Fact]
     public async Task TestFullMissingX5c()
     {

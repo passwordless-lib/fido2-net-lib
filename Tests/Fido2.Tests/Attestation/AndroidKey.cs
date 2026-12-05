@@ -184,8 +184,38 @@ public class AndroidKey : Fido2Tests.Attestation
         Assert.StartsWith("Failed to extract public key from android key: ", ex.Message);
     }
 
+    [Theory]
+    [InlineData(COSE.Algorithm.RS256)]
+    [InlineData(COSE.Algorithm.RS384)]
+    [InlineData(COSE.Algorithm.RS512)]
+    [InlineData(COSE.Algorithm.PS256)]
+    [InlineData(COSE.Algorithm.PS384)]
+    [InlineData(COSE.Algorithm.PS512)]
+    public async Task TestAndroidKeyRsa(COSE.Algorithm alg)
+    {
+        _attestationObject = new CborMap { { "fmt", "android-key" } };
+        using var rsaAtt = RSA.Create(2048);
+        var attRequest = new CertificateRequest("CN=AndroidKeyTesting, OU=Authenticator Attestation, O=FIDO2-NET-LIB, C=US", rsaAtt, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+
+        attRequest.CertificateExtensions.Add(new X509Extension("1.3.6.1.4.1.11129.2.1.17", EncodeAttestationRecord(), false));
+
+        using X509Certificate2 attestnCert = attRequest.CreateSelfSigned(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(2));
+
+        _attestationObject.Add("attStmt", new CborMap {
+            { "alg", alg },
+            { "x5c", new CborArray { attestnCert.RawData } },
+            { "sig", SignData(COSE.KeyType.RSA, alg, COSE.EllipticCurve.Reserved, rsa: rsaAtt) }
+        });
+
+        var credential = await MakeAttestationResponseAsync();
+
+        Assert.Equal("android-key", credential.AttestationFormat);
+        Assert.Equal("basic", credential.AttestationType);
+        Assert.Equal(_credentialPublicKey.GetBytes(), credential.PublicKey);
+    }
+
     [Fact]
-    public async Task TestAndroidKeyX5cCertNotEc()
+    public async Task TestAndroidKeyRsaBadSig()
     {
         _attestationObject = new CborMap { { "fmt", "android-key" } };
         using var rsaAtt = RSA.Create(2048);
@@ -203,8 +233,143 @@ public class AndroidKey : Fido2Tests.Attestation
 
         var ex = await Assert.ThrowsAsync<Fido2VerificationException>(MakeAttestationResponseAsync);
         Assert.Equal(Fido2ErrorCode.InvalidAttestation, ex.Code);
-        Assert.Equal("Invalid android-key attestation public key", ex.Message);
+        Assert.Equal(Fido2ErrorMessages.InvalidAndroidKeyAttestationSignature, ex.Message);
     }
+
+    [Fact]
+    public async Task TestAndroidKeyRsaWithEcdsaAlg()
+    {
+        _attestationObject = new CborMap { { "fmt", "android-key" } };
+        using var rsaAtt = RSA.Create(2048);
+        var attRequest = new CertificateRequest("CN=AndroidKeyTesting, OU=Authenticator Attestation, O=FIDO2-NET-LIB, C=US", rsaAtt, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+
+        attRequest.CertificateExtensions.Add(new X509Extension("1.3.6.1.4.1.11129.2.1.17", EncodeAttestationRecord(), false));
+
+        using X509Certificate2 attestnCert = attRequest.CreateSelfSigned(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(2));
+
+        _attestationObject.Add("attStmt", new CborMap {
+            { "alg", COSE.Algorithm.ES256 },
+            { "x5c", new CborArray { attestnCert.RawData } },
+            { "sig", new byte[256] }
+        });
+
+        var ex = await Assert.ThrowsAsync<Fido2VerificationException>(MakeAttestationResponseAsync);
+        Assert.Equal(Fido2ErrorCode.InvalidAttestation, ex.Code);
+        Assert.Equal(Fido2ErrorMessages.InvalidAndroidKeyAttestationAlgorithm, ex.Message);
+    }
+
+#if NET10_0_OR_GREATER
+
+    // Creating a certificate for an ML-DSA key still goes through APIs .NET 10 marks as experimental.
+#pragma warning disable SYSLIB5006
+    public static TheoryData<COSE.Algorithm, MLDsaAlgorithm> MLDsaAlgorithms => new()
+    {
+        { COSE.Algorithm.MLDSA44, MLDsaAlgorithm.MLDsa44 },
+        { COSE.Algorithm.MLDSA65, MLDsaAlgorithm.MLDsa65 },
+        { COSE.Algorithm.MLDSA87, MLDsaAlgorithm.MLDsa87 },
+    };
+
+    private X509Certificate2 MakeMLDsaAttestationCertificate(MLDsa key)
+    {
+        var subject = new X500DistinguishedName("CN=AndroidKeyTesting, OU=Authenticator Attestation, O=FIDO2-NET-LIB, C=US");
+        var generator = X509SignatureGenerator.CreateForMLDsa(key);
+        var request = new CertificateRequest(subject, generator.PublicKey, HashAlgorithmName.SHA256);
+
+        request.CertificateExtensions.Add(new X509Extension("1.3.6.1.4.1.11129.2.1.17", EncodeAttestationRecord(), false));
+
+        return request.Create(subject, generator, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(2), RandomNumberGenerator.GetBytes(8));
+    }
+
+    private void SetMLDsaCredentialPublicKey(COSE.Algorithm alg, MLDsa key)
+    {
+        _credentialPublicKey = new CredentialPublicKey(new CborMap
+        {
+            { COSE.KeyCommonParameter.KeyType, COSE.KeyType.AKP },
+            { COSE.KeyCommonParameter.Alg, alg },
+            { (int)COSE.KeyTypeParameter.Pub, key.ExportMLDsaPublicKey() }
+        });
+    }
+
+    [Theory]
+    [MemberData(nameof(MLDsaAlgorithms))]
+    public async Task TestAndroidKeyMLDsa(COSE.Algorithm alg, MLDsaAlgorithm parameterSet)
+    {
+        if (!MLDsa.IsSupported)
+        {
+            return;
+        }
+
+        using var key = MLDsa.GenerateKey(parameterSet);
+        using X509Certificate2 attestnCert = MakeMLDsaAttestationCertificate(key);
+        SetMLDsaCredentialPublicKey(alg, key);
+
+        _attestationObject = new CborMap { { "fmt", "android-key" } };
+        _attestationObject.Add("attStmt", new CborMap {
+            { "alg", alg },
+            { "x5c", new CborArray { attestnCert.RawData } },
+            { "sig", key.SignData(_attToBeSigned) }
+        });
+
+        var credential = await MakeAttestationResponseAsync(null, pubKeyCredParams: [new PubKeyCredParam(alg)]);
+
+        Assert.Equal("android-key", credential.AttestationFormat);
+        Assert.Equal("basic", credential.AttestationType);
+        Assert.Equal(_credentialPublicKey.GetBytes(), credential.PublicKey);
+    }
+
+    [Fact]
+    public async Task TestAndroidKeyMLDsaBadSig()
+    {
+        if (!MLDsa.IsSupported)
+        {
+            return;
+        }
+
+        using var key = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
+        using X509Certificate2 attestnCert = MakeMLDsaAttestationCertificate(key);
+        SetMLDsaCredentialPublicKey(COSE.Algorithm.MLDSA65, key);
+
+        var sig = key.SignData(_attToBeSigned);
+        sig[0] ^= 0x01;
+
+        _attestationObject = new CborMap { { "fmt", "android-key" } };
+        _attestationObject.Add("attStmt", new CborMap {
+            { "alg", COSE.Algorithm.MLDSA65 },
+            { "x5c", new CborArray { attestnCert.RawData } },
+            { "sig", sig }
+        });
+
+        var ex = await Assert.ThrowsAsync<Fido2VerificationException>(() => MakeAttestationResponseAsync(null, pubKeyCredParams: [new PubKeyCredParam(COSE.Algorithm.MLDSA65)]));
+        Assert.Equal(Fido2ErrorCode.InvalidAttestation, ex.Code);
+        Assert.Equal(Fido2ErrorMessages.InvalidAndroidKeyAttestationSignature, ex.Message);
+    }
+
+    [Fact]
+    public async Task TestAndroidKeyMLDsaAlgMismatch()
+    {
+        if (!MLDsa.IsSupported)
+        {
+            return;
+        }
+
+        using var key = MLDsa.GenerateKey(MLDsaAlgorithm.MLDsa65);
+        using X509Certificate2 attestnCert = MakeMLDsaAttestationCertificate(key);
+        SetMLDsaCredentialPublicKey(COSE.Algorithm.MLDSA65, key);
+
+        _attestationObject = new CborMap { { "fmt", "android-key" } };
+        _attestationObject.Add("attStmt", new CborMap {
+            { "alg", COSE.Algorithm.MLDSA87 },
+            { "x5c", new CborArray { attestnCert.RawData } },
+            { "sig", key.SignData(_attToBeSigned) }
+        });
+
+        var ex = await Assert.ThrowsAsync<Fido2VerificationException>(() => MakeAttestationResponseAsync(null, pubKeyCredParams: [new PubKeyCredParam(COSE.Algorithm.MLDSA65)]));
+        Assert.Equal(Fido2ErrorCode.InvalidAttestation, ex.Code);
+        Assert.Equal(Fido2ErrorMessages.InvalidAndroidKeyAttestationAlgorithm, ex.Message);
+    }
+
+#pragma warning restore SYSLIB5006
+#endif
 
     [Fact]
     public async Task TestAndroidKeyMissingAlg()
