@@ -40,4 +40,10 @@
     <!-- Avoid annoying build warnings when packing using the solution file -->
     <IsTestProject>false</IsTestProject>
   </PropertyGroup>
+
+  <!-- Ensure consistent NuGet configuration when used as a submodule. -->
+  <PropertyGroup>
+    <!-- Prevent inheriting NuGet configuration from parent directories. -->
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)nuget.config</RestoreConfigFile>
+  </PropertyGroup>
 </Project>
