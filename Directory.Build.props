@@ -44,6 +44,6 @@
   <!-- Ensure consistent NuGet configuration when used as a submodule. -->
   <PropertyGroup>
     <!-- Prevent inheriting NuGet configuration from parent directories. -->
-    <RestoreConfigFile>$(MSBuildThisFileDirectory)NuGet.Config</RestoreConfigFile>
+    <RestoreConfigFile>$(MSBuildThisFileDirectory)nuget.config</RestoreConfigFile>
   </PropertyGroup>
 </Project>
